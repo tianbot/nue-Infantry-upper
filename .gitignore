@@ -32,3 +32,28 @@
 *.app
 
 .vscode
+
+# ROS / catkin 构建产物
+build/
+devel/
+install/
+logs/
+__pycache__/
+*.pyc
+*.pyo
+.catkin_workspace
+.catkin_tools/
+.catkin_make/
+
+# IDE
+.idea/
+
+# 通用
+node_modules/
+outputs/
+.workbuddy/cache/
+.workbuddy/tmp/
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
