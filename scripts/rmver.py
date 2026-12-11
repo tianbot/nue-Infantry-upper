@@ -291,10 +291,12 @@ def chunks_by_frame(data):
 class VersionQueryClient:
     """一次只处理一个待决查询的只读版本查询客户端。"""
 
-    def __init__(self, transport, timeout_ms=500.0, state_path=None):
+    def __init__(self, transport, timeout_ms=500.0, state_path=None,
+                 fresh_start=False):
         self.transport = transport
         self.timeout_ms = float(timeout_ms)
         self.state_path = state_path   # 跨进程请求标识记录；None = 不启用
+        self.fresh_start = bool(fresh_start)   # 显式声明「独立回放的干净起点」
         self._pending = None       # 待决查询序号
         self._last_seq = 0         # 本进程内已发出的最大 seq
         self._buf = bytearray()
@@ -302,6 +304,9 @@ class VersionQueryClient:
         self._events = []
         self._identity_reused = False
         self._reused_detail = None
+        self._history_status = None
+        self._history_unattributable = False
+        self._history_detail = None
 
     # -- 状态查询 -------------------------------------------------
     @property
@@ -312,20 +317,51 @@ class VersionQueryClient:
     def identity_reused(self):
         return self._identity_reused
 
+    def _attribution_basis(self):
+        """给出本次判定所依据的归属结论，供调用者审计。"""
+        if self._identity_reused:
+            return "request_identity_previously_used"
+        if self._history_unattributable:
+            return "history_%s_unattributable" % self._history_status
+        if self._history_status == "disabled":
+            return "history_tracking_disabled"
+        if self.fresh_start:
+            return "explicit_fresh_start"
+        return "request_identity_not_seen_before"
+
     # -- 跨进程请求标识记录 ---------------------------------------
     def _load_state(self):
-        """读持久化的请求标识记录。不存在或损坏时返回空记录。"""
-        if not self.state_path or not os.path.exists(self.state_path):
-            return {"version": 1, "used": {}}
+        """读持久化的请求标识记录。
+
+        返回 (state, status)，status 取 "ok" / "missing" / "corrupt" / "disabled"。
+
+        关键：**「缺失」与「损坏」不等于「首次查询」**。
+        状态文件可能被清理、被写坏、或根本是另一个调用者留下的。
+        在这种情况下，客户端无法区分「独立回放的干净起点」与
+        「延续上一次查询但历史丢了」，归属未知。
+        只有调用者用 fresh_start 显式声明干净起点，才允许按首次处理。
+        """
+        if not self.state_path:
+            return {"version": 1, "used": {}}, "disabled"
+        if not os.path.exists(self.state_path):
+            return {"version": 1, "used": {}}, "missing"
         try:
             with open(self.state_path, encoding="utf-8") as f:
                 st = json.load(f)
-            if not isinstance(st, dict) or "used" not in st:
-                return {"version": 1, "used": {}}
-            return st
+            if (not isinstance(st, dict) or "used" not in st
+                    or not isinstance(st["used"], dict)):
+                return {"version": 1, "used": {}}, "corrupt"
+            return st, "ok"
         except (OSError, ValueError):
-            # 状态损坏不应阻断查询，但也绝不因此放宽归属判定
-            return {"version": 1, "used": {}, "_corrupt": True}
+            return {"version": 1, "used": {}}, "corrupt"
+
+    def _reset_state_file(self):
+        """fresh_start 时清空历史，确保本次是真正的干净起点。"""
+        if self.state_path and os.path.exists(self.state_path):
+            try:
+                os.remove(self.state_path)
+            except OSError:
+                pass
 
     def _save_state(self, state):
         """原子写回状态。失败时抛出，由调用方决定如何看待。"""
@@ -346,8 +382,22 @@ class VersionQueryClient:
 
         跨进程复用的 seq 会让「旧回应」在 P1-P4 上全部命中，
         客户端无法证明因果关系。此时必须记下，供判定段降级。
+
+        若历史记录缺失或损坏，且调用者未声明 fresh_start，
+        同样记入「归属未知」：不能当作首次查询。
         """
-        state = self._load_state()
+        state, status = self._load_state()
+        self._history_status = status
+
+        if status in ("missing", "corrupt") and not self.fresh_start:
+            self._history_unattributable = True
+            self._history_detail = {
+                "status": status,
+                "state_file": self.state_path,
+                "hint": ("历史缺失或损坏时无法区分独立回放与延续上次查询；"
+                         "确认是干净起点请显式使用 fresh_start/--fresh-start"),
+            }
+
         rec = state.get("used", {}).get(str(seq))
         reused = rec is not None
         self._identity_reused = reused
@@ -375,8 +425,14 @@ class VersionQueryClient:
         request = build_version_request(seq, session, sender, reciver)
         req_sha = hashlib.sha256(request).hexdigest()
 
+        # fresh_start：调用者显式声明这是「独立回放的干净起点」，
+        # 先清空历史，使本次成为真正的首次查询
+        if self.fresh_start:
+            self._reset_state_file()
+
         # 跨进程归属检查必须在发出前完成：若此 seq 已被前一次进程用过，
-        # 则本次即便 P1-P4 全中也无法证明「这是回应我」
+        # 或历史缺失/损坏但未声明 fresh_start，则本次即便 P1-P4 全中
+        # 也无法证明「这是回应我」
         reused = self._check_identity_reuse(seq, req_sha)
 
         self._pending = seq
@@ -384,7 +440,7 @@ class VersionQueryClient:
 
         # 立即登记，避免中途崩溃后再次复用
         if self.state_path:
-            state = self._load_state()
+            state, _ = self._load_state()
             state.setdefault("used", {})[str(seq)] = {
                 "request_sha256": req_sha,
                 "last_seen": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -492,6 +548,12 @@ class VersionQueryClient:
                 # 该 ACK 可能来自上一次进程留下的缓冲残留。
                 verdict = INCONCLUSIVE
                 deadline_reason = "identity_reused_unattributable"
+            elif self._history_unattributable:
+                # 历史缺失或损坏，且调用者未声明干净起点：
+                # 无法区分「独立回放」与「延续上次查询但历史丢了」，
+                # 归属未知，不得报成功
+                verdict = INCONCLUSIVE
+                deadline_reason = "history_unattributable"
             else:
                 verdict = PASS
                 deadline_reason = "matched"
@@ -521,10 +583,12 @@ class VersionQueryClient:
         attribution = {
             "identity_reused": self._identity_reused,
             "reused_detail": self._reused_detail,
+            "history_status": self._history_status,
+            "history_unattributable": self._history_unattributable,
+            "history_detail": self._history_detail,
+            "fresh_start": self.fresh_start,
             "state_file": self.state_path,
-            "basis": ("request_identity_not_seen_before"
-                      if not self._identity_reused
-                      else "request_identity_previously_used"),
+            "basis": self._attribution_basis(),
         }
 
         result = {
@@ -580,11 +644,13 @@ def default_state_path(input_path):
 
 def run_case(input_path, seq, case_id=None, timeout_ms=500.0,
              session=1, payload_expect=FIRMWARE_VERSION_SOURCE,
-             extra_chunks=None, state_path="auto"):
+             extra_chunks=None, state_path="auto", fresh_start=False):
     """读一份输入，跑一次查询，返回结果 dict。
 
     state_path: "auto" = 按输入文件派生；None = 不启用持久化；
                 其它字符串 = 显式指定（测试用，保证隔离）。
+    fresh_start: True 表示调用者确知这是独立回放的干净起点。
+                 False（默认）时，历史缺失或损坏会被判为归属未知。
     """
     if state_path == "auto":
         state_path = default_state_path(input_path)
@@ -598,7 +664,8 @@ def run_case(input_path, seq, case_id=None, timeout_ms=500.0,
 
     transport = FileReplayTransport(chunks, label=input_path)
     client = VersionQueryClient(transport, timeout_ms=timeout_ms,
-                                state_path=state_path)
+                                state_path=state_path,
+                                fresh_start=fresh_start)
     result = client.query(seq, session=session)
 
     result["case_id"] = case_id or input_path
@@ -633,8 +700,9 @@ def _print_summary(result):
           % (result["elapsed_ms"], result["timeout_ms"],
              result["deadline"]["reason"]))
     att = result.get("attribution") or {}
-    print("  attribution: reused=%s basis=%s"
-          % (att.get("identity_reused"), att.get("basis")))
+    print("  attribution: reused=%s history=%s basis=%s"
+          % (att.get("identity_reused"), att.get("history_status"),
+             att.get("basis")))
     reply = result["reply"]
     if reply.get("found"):
         print("  reply      : offset=%d seq=%d sender=0x%02x payload=0x%08x"
@@ -660,8 +728,11 @@ def main(argv=None):
     ap.add_argument("--json-out", default=None, help="结果 JSON 输出路径")
     ap.add_argument("--state-path", default="auto",
                     help="请求标识记录文件；auto=按输入文件派生，'' = 不启用")
+    ap.add_argument("--fresh-start", action="store_true",
+                    help="声明本次是独立回放的干净起点（会先清空历史）。"
+                         "不传此参数时，历史缺失或损坏将被判为归属未知")
     ap.add_argument("--reset-state", action="store_true",
-                    help="先删除状态文件再运行（仅用于需要干净起点的复跑）")
+                    help="--fresh-start 的旧别名，保留兼容")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
 
@@ -671,14 +742,15 @@ def main(argv=None):
     elif state_path == "":
         state_path = None
 
-    if args.reset_state and state_path and os.path.exists(state_path):
+    fresh_start = bool(args.fresh_start or args.reset_state)
+    if fresh_start and state_path and os.path.exists(state_path):
         os.remove(state_path)
 
     try:
         result = run_case(
             args.input, args.seq, case_id=args.case_id,
             timeout_ms=args.timeout_ms, session=args.session,
-            state_path=state_path)
+            state_path=state_path, fresh_start=fresh_start)
     except Exception as exc:                      # noqa: BLE001
         import traceback
         err = {

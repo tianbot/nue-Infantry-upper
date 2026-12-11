@@ -72,7 +72,7 @@ class TestSixCases(Base):
     def test_case1_normal_reply(self):
         r = rmver.run_case(fixture("case1_normal_reply", "input.bin"),
                            seq=1, case_id="case1",
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         self.assertEqual(r["verdict"], rmver.PASS)
         self.assertEqual(r["exit_status"], 0)
         self.assertTrue(r["reply"]["found"])
@@ -87,7 +87,7 @@ class TestSixCases(Base):
     def test_case2_periodic_only(self):
         r = rmver.run_case(fixture("case2_periodic_only", "input.bin"),
                            seq=2, case_id="case2", timeout_ms=120.0,
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         self.assertEqual(r["verdict"], rmver.FAIL_NO_REPLY)
         self.assertEqual(r["exit_status"], 2)
         self.assertFalse(r["reply"]["found"])
@@ -99,7 +99,7 @@ class TestSixCases(Base):
     def test_case3_other_source(self):
         r = rmver.run_case(fixture("case3_other_source", "input.bin"),
                            seq=3, case_id="case3",
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         self.assertEqual(r["verdict"], rmver.FAIL_MISMATCH)
         self.assertEqual(r["exit_status"], 3)
         self.assertFalse(r["reply"]["found"])
@@ -112,7 +112,7 @@ class TestSixCases(Base):
         """重点：旧回应先到，成功必须由新回应触发。"""
         r = rmver.run_case(fixture("case4_stale_reply", "input.bin"),
                            seq=5, case_id="case4",
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         self.assertEqual(r["verdict"], rmver.PASS)
         self.assertEqual(r["exit_status"], 0)
 
@@ -134,7 +134,7 @@ class TestSixCases(Base):
     def test_case5a_timeout_link_alive(self):
         r = rmver.run_case(fixture("case5_timeout", "input_periodic_only.bin"),
                            seq=6, case_id="case5a", timeout_ms=120.0,
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         self.assertEqual(r["verdict"], rmver.FAIL_NO_REPLY)
         self.assertEqual(r["exit_status"], 2)
         self.assertEqual(r["link_status"], "alive")
@@ -145,7 +145,7 @@ class TestSixCases(Base):
     def test_case5b_timeout_link_dead(self):
         r = rmver.run_case(fixture("case5_timeout", "input_empty.bin"),
                            seq=6, case_id="case5b", timeout_ms=120.0,
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         self.assertEqual(r["verdict"], rmver.FAIL_NO_REPLY)
         self.assertEqual(r["exit_status"], 2)
         self.assertEqual(r["link_status"], "dead")
@@ -156,10 +156,10 @@ class TestSixCases(Base):
     def test_case6_two_phases(self):
         a = rmver.run_case(fixture("case6_reconnect", "input_segment_a.bin"),
                            seq=10, case_id="case6A",
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         b = rmver.run_case(fixture("case6_reconnect", "input_segment_b.bin"),
                            seq=11, case_id="case6B",
-                           state_path=self.fresh_state())
+                           state_path=self.fresh_state(), fresh_start=True)
         self.assertEqual(a["verdict"], rmver.PASS)
         self.assertEqual(a["reply"]["seq"], 10)
         self.assertEqual(b["verdict"], rmver.PASS)
@@ -185,7 +185,7 @@ class TestCrossProcessIdentityReuse(Base):
         seg_a = fixture("case6_reconnect", "input_segment_a.bin")
 
         p1 = self._cli("--input", seg_a, "--seq", "10", "--case-id", "p1",
-                       "--state-path", state, "--quiet")
+                       "--state-path", state, "--fresh-start", "--quiet")
         self.assertEqual(p1.returncode, 0, p1.stderr[-400:])
 
         out2 = os.path.join(self._tmpdir, "p2.json")
@@ -213,13 +213,17 @@ class TestCrossProcessIdentityReuse(Base):
         seg_a = fixture("case6_reconnect", "input_segment_a.bin")
         seg_b = fixture("case6_reconnect", "input_segment_b.bin")
 
+        # 1) 干净起点 + seq=10 → 成功
         self.assertEqual(
             self._cli("--input", seg_a, "--seq", "10",
-                      "--state-path", state, "--quiet").returncode, 0)
+                      "--state-path", state, "--fresh-start",
+                      "--quiet").returncode, 0)
+        # 2) 同一历史、复用 seq=10（不带 fresh-start）→ 必须失败
         self.assertNotEqual(
             self._cli("--input", seg_a, "--seq", "10",
                       "--state-path", state, "--quiet").returncode, 0)
 
+        # 3) 新请求 seq=11 → 仍可成功（历史完好，seq 11 未被用过）
         out = os.path.join(self._tmpdir, "new.json")
         p3 = self._cli("--input", seg_b, "--seq", "11",
                        "--state-path", state, "--json-out", out, "--quiet")
@@ -229,16 +233,19 @@ class TestCrossProcessIdentityReuse(Base):
             r = json.load(f)
         self.assertEqual(r["verdict"], rmver.PASS)
         self.assertFalse(r["attribution"]["identity_reused"])
+        self.assertEqual(r["attribution"]["basis"],
+                         "request_identity_not_seen_before")
         self.assertEqual(r["reply"]["seq"], 11)
 
     def test_reset_state_allows_clean_rerun(self):
-        """--reset-state 提供干净起点，用于批量复跑。"""
+        """--reset-state 是 --fresh-start 的别名，提供干净起点。"""
         state = self.fresh_state()
         seg_a = fixture("case6_reconnect", "input_segment_a.bin")
 
         self.assertEqual(
             self._cli("--input", seg_a, "--seq", "10",
-                      "--state-path", state, "--quiet").returncode, 0)
+                      "--state-path", state, "--fresh-start",
+                      "--quiet").returncode, 0)
         self.assertNotEqual(
             self._cli("--input", seg_a, "--seq", "10",
                       "--state-path", state, "--quiet").returncode, 0)
@@ -247,13 +254,127 @@ class TestCrossProcessIdentityReuse(Base):
                       "--reset-state", "--quiet").returncode, 0)
 
     def test_repeatable_independent_runs(self):
-        """同一测试重复运行不受历史状态影响（隔离正确）。"""
+        """同一测试重复运行：每次新状态目录 + 显式干净起点，均成功。"""
         seg_a = fixture("case6_reconnect", "input_segment_a.bin")
         for _ in range(2):
             s = self.fresh_state()
             p = self._cli("--input", seg_a, "--seq", "10",
-                          "--state-path", s, "--quiet")
-            self.assertEqual(p.returncode, 0)
+                          "--state-path", s, "--fresh-start", "--quiet")
+            self.assertEqual(p.returncode, 0, p.stderr[-300:])
+
+    # ---------- 本轮新增：历史缺失 / 损坏 ----------
+
+    def test_missing_history_same_seq_is_unattributable(self):
+        """延续同一连接历史，但历史文件被删：归属未知，不得报成功。"""
+        state = self.fresh_state()
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+        out = os.path.join(self._tmpdir, "missing.json")
+
+        # 第一次：干净起点，成功
+        p1 = self._cli("--input", seg_a, "--seq", "10",
+                       "--state-path", state, "--fresh-start", "--quiet")
+        self.assertEqual(p1.returncode, 0, p1.stderr[-300:])
+
+        # 模拟历史记录丢失（保留同一状态路径与序号）
+        os.remove(state)
+        self.assertFalse(os.path.exists(state))
+
+        # 第二次：不带 fresh-start，只回放旧回应 → 归属无法确认
+        p2 = self._cli("--input", seg_a, "--seq", "10",
+                       "--state-path", state, "--json-out", out, "--quiet")
+        self.assertNotEqual(p2.returncode, 0,
+                            "历史缺失时仍返回 0：%s" % p2.stderr[-300:])
+        self.assertEqual(p2.returncode, rmver.EXIT_CODES[rmver.INCONCLUSIVE])
+
+        with open(out, encoding="utf-8") as f:
+            r = json.load(f)
+        self.assertEqual(r["verdict"], rmver.INCONCLUSIVE)
+        self.assertEqual(r["deadline"]["reason"], "history_unattributable")
+        self.assertEqual(r["attribution"]["history_status"], "missing")
+        self.assertTrue(r["attribution"]["history_unattributable"])
+        self.assertEqual(r["attribution"]["basis"],
+                         "history_missing_unattributable")
+        # 证据保留：确实看到了那条 ACK
+        self.assertTrue(r["reply"]["found"])
+        self.assertEqual(r["reply"]["offset_in_capture"], 335)
+
+    def test_corrupt_history_is_unattributable(self):
+        """延续同一连接历史，但历史文件内容损坏：归属未知，不得报成功。"""
+        state = self.fresh_state()
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+        out = os.path.join(self._tmpdir, "corrupt.json")
+
+        p1 = self._cli("--input", seg_a, "--seq", "10",
+                       "--state-path", state, "--fresh-start", "--quiet")
+        self.assertEqual(p1.returncode, 0, p1.stderr[-300:])
+
+        # 用不完整 JSON 替换历史
+        with open(state, "w", encoding="utf-8") as f:
+            f.write('{"version": 1, "used": {')
+
+        p2 = self._cli("--input", seg_a, "--seq", "10",
+                       "--state-path", state, "--json-out", out, "--quiet")
+        self.assertNotEqual(p2.returncode, 0,
+                            "历史损坏时仍返回 0：%s" % p2.stderr[-300:])
+        self.assertEqual(p2.returncode, rmver.EXIT_CODES[rmver.INCONCLUSIVE])
+
+        with open(out, encoding="utf-8") as f:
+            r = json.load(f)
+        self.assertEqual(r["verdict"], rmver.INCONCLUSIVE)
+        self.assertEqual(r["deadline"]["reason"], "history_unattributable")
+        self.assertEqual(r["attribution"]["history_status"], "corrupt")
+        self.assertEqual(r["attribution"]["basis"],
+                         "history_corrupt_unattributable")
+        self.assertTrue(r["reply"]["found"])
+
+    def test_corrupt_history_basis_differs_from_reuse(self):
+        """历史损坏与「标识复用」必须给出可区分的 reason，不得混为一谈。"""
+        state = self.fresh_state()
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+
+        p1 = self._cli("--input", seg_a, "--seq", "10",
+                       "--state-path", state, "--fresh-start", "--quiet")
+        self.assertEqual(p1.returncode, 0)
+
+        # 复用（历史完好）
+        out_reuse = os.path.join(self._tmpdir, "reuse.json")
+        self._cli("--input", seg_a, "--seq", "10", "--state-path", state,
+                  "--json-out", out_reuse, "--quiet")
+        with open(out_reuse, encoding="utf-8") as f:
+            r_reuse = json.load(f)
+
+        self.assertEqual(r_reuse["deadline"]["reason"],
+                         "identity_reused_unattributable")
+        self.assertEqual(r_reuse["attribution"]["basis"],
+                         "request_identity_previously_used")
+
+        # 历史损坏
+        with open(state, "w", encoding="utf-8") as f:
+            f.write("NOT JSON")
+        out_bad = os.path.join(self._tmpdir, "bad.json")
+        self._cli("--input", seg_a, "--seq", "10", "--state-path", state,
+                  "--json-out", out_bad, "--quiet")
+        with open(out_bad, encoding="utf-8") as f:
+            r_bad = json.load(f)
+
+        self.assertNotEqual(r_reuse["deadline"]["reason"],
+                            r_bad["deadline"]["reason"])
+        self.assertNotEqual(r_reuse["attribution"]["basis"],
+                            r_bad["attribution"]["basis"])
+
+    def test_disabled_history_tracking_is_labelled(self):
+        """完全关闭历史跟踪时，basis 必须显式标注，不得冒充已核实。"""
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+        out = os.path.join(self._tmpdir, "disabled.json")
+        p = self._cli("--input", seg_a, "--seq", "10",
+                      "--state-path", "", "--json-out", out, "--quiet")
+        with open(out, encoding="utf-8") as f:
+            r = json.load(f)
+        self.assertEqual(r["attribution"]["history_status"], "disabled")
+        self.assertEqual(r["attribution"]["basis"],
+                         "history_tracking_disabled")
+        self.assertEqual(p.returncode, 0,
+                         "显式关闭跟踪时按独立回放处理（调用者自负）")
 
 
 # ---------------------------------------------------------------- 同进程
@@ -270,7 +391,7 @@ class TestReconnectStaleReply(Base):
         tr = rmver.FileReplayTransport([bg + old_ack, new_ack],
                                        label="reconnect_stale")
         cli = rmver.VersionQueryClient(tr, timeout_ms=200.0,
-                                       state_path=self.fresh_state())
+                                       state_path=self.fresh_state(), fresh_start=True)
         r = cli.query(seq=11)
 
         self.assertEqual(r["verdict"], rmver.PASS)
@@ -284,7 +405,7 @@ class TestReconnectStaleReply(Base):
         old_ack = rmver.build_ack_frame(10, rmver.FIRMWARE_VERSION_SOURCE)
         tr = rmver.FileReplayTransport([old_ack], label="stale_only")
         cli = rmver.VersionQueryClient(tr, timeout_ms=120.0,
-                                       state_path=self.fresh_state())
+                                       state_path=self.fresh_state(), fresh_start=True)
         r = cli.query(seq=11)
 
         self.assertNotEqual(r["verdict"], rmver.PASS)
@@ -299,7 +420,7 @@ class TestOnePendingQuery(Base):
         bg = load(fixture("case2_periodic_only", "input.bin"))
         tr = rmver.FileReplayTransport([bg], label="pending")
         cli = rmver.VersionQueryClient(tr, timeout_ms=60.0,
-                                       state_path=self.fresh_state())
+                                       state_path=self.fresh_state(), fresh_start=True)
         cli._pending = 7
         with self.assertRaises(RuntimeError):
             cli.query(seq=8)
@@ -308,7 +429,7 @@ class TestOnePendingQuery(Base):
         bg = load(fixture("case2_periodic_only", "input.bin"))
         tr = rmver.FileReplayTransport([bg, bg], label="seq")
         cli = rmver.VersionQueryClient(tr, timeout_ms=40.0,
-                                       state_path=self.fresh_state())
+                                       state_path=self.fresh_state(), fresh_start=True)
         cli.query(seq=5)
         with self.assertRaises(RuntimeError):
             cli.query(seq=5)
@@ -319,7 +440,7 @@ class TestOnePendingQuery(Base):
         bg = load(fixture("case2_periodic_only", "input.bin"))
         tr = rmver.FileReplayTransport([bg, bg], label="clear")
         cli = rmver.VersionQueryClient(tr, timeout_ms=40.0,
-                                       state_path=self.fresh_state())
+                                       state_path=self.fresh_state(), fresh_start=True)
         cli.query(seq=1)
         self.assertIsNone(cli.pending)
         cli.query(seq=2)
@@ -334,7 +455,7 @@ class TestDeadlineBasis(Base):
         chunks = [bg[i:i + 40] for i in range(0, len(bg), 40)]
         tr = rmver.FileReplayTransport(chunks, label="drip")
         cli = rmver.VersionQueryClient(tr, timeout_ms=150.0,
-                                       state_path=self.fresh_state())
+                                       state_path=self.fresh_state(), fresh_start=True)
         r = cli.query(seq=1)
         self.assertEqual(r["verdict"], rmver.FAIL_NO_REPLY)
         self.assertLess(r["elapsed_ms"], 150.0 + 200.0)
@@ -392,7 +513,7 @@ class TestCliContract(Base):
         for path, seq, want in cases:
             p = self._run("--input", path, "--seq", seq,
                           "--timeout-ms", "100", "--quiet",
-                          "--state-path", self.fresh_state())
+                          "--state-path", self.fresh_state(), "--fresh-start")
             self.assertEqual(p.returncode, want,
                              "%s -> rc=%d want=%d err=%s"
                              % (os.path.basename(os.path.dirname(path)),
@@ -403,7 +524,7 @@ class TestCliContract(Base):
         p = self._run("--input", fixture("case4_stale_reply", "input.bin"),
                       "--seq", "5", "--case-id", "case4",
                       "--json-out", out, "--quiet",
-                      "--state-path", self.fresh_state())
+                      "--state-path", self.fresh_state(), "--fresh-start")
         self.assertEqual(p.returncode, 0)
         with open(out, encoding="utf-8") as f:
             r = json.load(f)
