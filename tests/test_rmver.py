@@ -362,19 +362,120 @@ class TestCrossProcessIdentityReuse(Base):
         self.assertNotEqual(r_reuse["attribution"]["basis"],
                             r_bad["attribution"]["basis"])
 
-    def test_disabled_history_tracking_is_labelled(self):
-        """完全关闭历史跟踪时，basis 必须显式标注，不得冒充已核实。"""
+    def test_disabled_history_tracking_without_fresh_is_not_success(self):
+        """关闭跟踪且未声明干净起点：归属不可确认，不得报成功。"""
         seg_a = fixture("case6_reconnect", "input_segment_a.bin")
         out = os.path.join(self._tmpdir, "disabled.json")
         p = self._cli("--input", seg_a, "--seq", "10",
-                      "--state-path", "", "--json-out", out, "--quiet")
+                      "--state-path=", "--json-out", out, "--quiet")
         with open(out, encoding="utf-8") as f:
             r = json.load(f)
         self.assertEqual(r["attribution"]["history_status"], "disabled")
         self.assertEqual(r["attribution"]["basis"],
-                         "history_tracking_disabled")
-        self.assertEqual(p.returncode, 0,
-                         "显式关闭跟踪时按独立回放处理（调用者自负）")
+                         "history_disabled_unattributable")
+        self.assertEqual(r["verdict"], rmver.INCONCLUSIVE)
+        self.assertEqual(p.returncode, rmver.EXIT_CODES[rmver.INCONCLUSIVE],
+                         "关闭跟踪且未声明干净起点时不应返回 0")
+
+    def test_disabled_history_tracking_with_fresh_succeeds(self):
+        """关闭跟踪 + 显式声明干净起点：正常成功。"""
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+        out = os.path.join(self._tmpdir, "disabled_fresh.json")
+        p = self._cli("--input", seg_a, "--seq", "10", "--state-path=",
+                      "--fresh-start", "--json-out", out, "--quiet")
+        self.assertEqual(p.returncode, 0, p.stderr[-300:])
+        with open(out, encoding="utf-8") as f:
+            r = json.load(f)
+        self.assertEqual(r["verdict"], rmver.PASS)
+        self.assertEqual(r["attribution"]["basis"], "explicit_fresh_start")
+
+    # ---------- 本轮新增：历史不完整时连续查询不得自我修复 ----------
+
+    def test_three_step_missing_history_cannot_self_heal(self):
+        """任务卡三轮复现：0 / 4 / 4。
+
+        s1 干净起点 seq=10 -> 0
+        s2 历史丢失后 seq=11 -> 4（登记 11）
+        s3 仅重放最初的 seq=10 旧回应 -> 必须仍为 4，
+           不能因为 s2 登记过 11 就把文件当成「完整历史」。
+        """
+        state = self.fresh_state()
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+        seg_b = fixture("case6_reconnect", "input_segment_b.bin")
+
+        p1 = self._cli("--input", seg_a, "--seq", "10",
+                       "--state-path", state, "--fresh-start", "--quiet")
+        self.assertEqual(p1.returncode, 0, p1.stderr[-300:])
+
+        os.remove(state)          # 历史丢失
+
+        p2 = self._cli("--input", seg_b, "--seq", "11",
+                       "--state-path", state, "--quiet")
+        self.assertEqual(p2.returncode, rmver.EXIT_CODES[rmver.INCONCLUSIVE],
+                         "s2 应为 4，实际 %d" % p2.returncode)
+
+        out3 = os.path.join(self._tmpdir, "s3.json")
+        p3 = self._cli("--input", seg_a, "--seq", "10",
+                       "--state-path", state, "--json-out", out3, "--quiet")
+        self.assertNotEqual(p3.returncode, 0,
+                            "s3 仍误报成功：历史不完整时登记新请求不能恢复旧记录")
+        self.assertEqual(p3.returncode, rmver.EXIT_CODES[rmver.INCONCLUSIVE])
+        with open(out3, encoding="utf-8") as f:
+            r3 = json.load(f)
+        self.assertEqual(r3["verdict"], rmver.INCONCLUSIVE)
+        self.assertEqual(r3["attribution"]["history_status"], "compromised")
+        self.assertEqual(r3["attribution"]["basis"],
+                         "history_compromised_unattributable")
+
+    def test_three_step_corrupt_history_cannot_self_heal(self):
+        """历史损坏后继续查询，同样不得自我修复。"""
+        state = self.fresh_state()
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+        seg_b = fixture("case6_reconnect", "input_segment_b.bin")
+
+        self.assertEqual(
+            self._cli("--input", seg_a, "--seq", "10",
+                      "--state-path", state, "--fresh-start",
+                      "--quiet").returncode, 0)
+
+        with open(state, "w", encoding="utf-8") as f:
+            f.write('{"version": 1, "used": {')
+
+        self.assertEqual(
+            self._cli("--input", seg_b, "--seq", "11",
+                      "--state-path", state, "--quiet").returncode,
+            rmver.EXIT_CODES[rmver.INCONCLUSIVE])
+        self.assertEqual(
+            self._cli("--input", seg_a, "--seq", "10",
+                      "--state-path", state, "--quiet").returncode,
+            rmver.EXIT_CODES[rmver.INCONCLUSIVE])
+
+    def test_fresh_start_after_compromised_restores_success(self):
+        """后续显式建立干净起点，可恢复正常查询。"""
+        state = self.fresh_state()
+        seg_a = fixture("case6_reconnect", "input_segment_a.bin")
+        seg_b = fixture("case6_reconnect", "input_segment_b.bin")
+
+        self.assertEqual(
+            self._cli("--input", seg_a, "--seq", "10",
+                      "--state-path", state, "--fresh-start",
+                      "--quiet").returncode, 0)
+        os.remove(state)
+        self.assertEqual(
+            self._cli("--input", seg_b, "--seq", "11",
+                      "--state-path", state, "--quiet").returncode,
+            rmver.EXIT_CODES[rmver.INCONCLUSIVE])
+
+        # 显式重建可信历史（输入只含 seq=10 的回应，故重建后用回 10）
+        out = os.path.join(self._tmpdir, "rebuild.json")
+        p = self._cli("--input", seg_a, "--seq", "10",
+                      "--state-path", state, "--fresh-start",
+                      "--json-out", out, "--quiet")
+        self.assertEqual(p.returncode, 0, p.stderr[-300:])
+        with open(out, encoding="utf-8") as f:
+            r = json.load(f)
+        self.assertEqual(r["verdict"], rmver.PASS)
+        self.assertEqual(r["attribution"]["basis"], "explicit_fresh_start")
 
 
 # ---------------------------------------------------------------- 同进程

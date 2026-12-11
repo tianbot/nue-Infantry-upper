@@ -323,10 +323,10 @@ class VersionQueryClient:
             return "request_identity_previously_used"
         if self._history_unattributable:
             return "history_%s_unattributable" % self._history_status
-        if self._history_status == "disabled":
-            return "history_tracking_disabled"
         if self.fresh_start:
             return "explicit_fresh_start"
+        if self._history_status == "disabled":
+            return "history_tracking_disabled"
         return "request_identity_not_seen_before"
 
     # -- 跨进程请求标识记录 ---------------------------------------
@@ -351,6 +351,10 @@ class VersionQueryClient:
             if (not isinstance(st, dict) or "used" not in st
                     or not isinstance(st["used"], dict)):
                 return {"version": 1, "used": {}}, "corrupt"
+            # 文件结构完好不代表历史完整：若上次是在历史不可信时登记的，
+            # 该文件只记录了「此后」的请求，之前用过什么已不可知
+            if st.get("trust") == "compromised":
+                return st, "compromised"
             return st, "ok"
         except (OSError, ValueError):
             return {"version": 1, "used": {}}, "corrupt"
@@ -389,13 +393,17 @@ class VersionQueryClient:
         state, status = self._load_state()
         self._history_status = status
 
-        if status in ("missing", "corrupt") and not self.fresh_start:
+        # 历史不可信的三种情形：文件缺失、文件损坏、显式关闭跟踪。
+        # 都必须由调用者用 fresh_start 显式重建，否则归属未知。
+        if status in ("missing", "corrupt", "compromised", "disabled") \
+                and not self.fresh_start:
             self._history_unattributable = True
             self._history_detail = {
                 "status": status,
                 "state_file": self.state_path,
-                "hint": ("历史缺失或损坏时无法区分独立回放与延续上次查询；"
-                         "确认是干净起点请显式使用 fresh_start/--fresh-start"),
+                "hint": ("历史缺失/损坏/不可信或未启用时，无法区分独立回放"
+                         "与延续上次查询；确认是干净起点请显式使用 "
+                         "fresh_start/--fresh-start，并重建可信历史"),
             }
 
         rec = state.get("used", {}).get(str(seq))
@@ -440,12 +448,21 @@ class VersionQueryClient:
 
         # 立即登记，避免中途崩溃后再次复用
         if self.state_path:
-            state, _ = self._load_state()
+            state, status0 = self._load_state()
             state.setdefault("used", {})[str(seq)] = {
                 "request_sha256": req_sha,
                 "last_seen": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
                 "process_pid": os.getpid(),
             }
+            # 关键：历史不可信时，把这一事实固化进文件。
+            # 否则「登记一个新请求」会伪造出「历史完整」的假象，
+            # 下一次查询旧 seq 就会被当成首次使用而误报成功。
+            if self.fresh_start:
+                state["trust"] = "trusted"
+            elif self._history_unattributable or status0 == "compromised":
+                state["trust"] = "compromised"
+            else:
+                state.setdefault("trust", "trusted")
             try:
                 self._save_state(state)
             except OSError as exc:
