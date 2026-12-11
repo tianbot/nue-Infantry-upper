@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 
@@ -290,19 +291,74 @@ def chunks_by_frame(data):
 class VersionQueryClient:
     """一次只处理一个待决查询的只读版本查询客户端。"""
 
-    def __init__(self, transport, timeout_ms=500.0):
+    def __init__(self, transport, timeout_ms=500.0, state_path=None):
         self.transport = transport
         self.timeout_ms = float(timeout_ms)
+        self.state_path = state_path   # 跨进程请求标识记录；None = 不启用
         self._pending = None       # 待决查询序号
         self._last_seq = 0         # 本进程内已发出的最大 seq
         self._buf = bytearray()
         self._pos = 0
         self._events = []
+        self._identity_reused = False
+        self._reused_detail = None
 
     # -- 状态查询 -------------------------------------------------
     @property
     def pending(self):
         return self._pending
+
+    @property
+    def identity_reused(self):
+        return self._identity_reused
+
+    # -- 跨进程请求标识记录 ---------------------------------------
+    def _load_state(self):
+        """读持久化的请求标识记录。不存在或损坏时返回空记录。"""
+        if not self.state_path or not os.path.exists(self.state_path):
+            return {"version": 1, "used": {}}
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                st = json.load(f)
+            if not isinstance(st, dict) or "used" not in st:
+                return {"version": 1, "used": {}}
+            return st
+        except (OSError, ValueError):
+            # 状态损坏不应阻断查询，但也绝不因此放宽归属判定
+            return {"version": 1, "used": {}, "_corrupt": True}
+
+    def _save_state(self, state):
+        """原子写回状态。失败时抛出，由调用方决定如何看待。"""
+        if not self.state_path:
+            return
+        d = os.path.dirname(os.path.abspath(self.state_path))
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, self.state_path)
+
+    def _check_identity_reuse(self, seq, request_sha256):
+        """判断本次请求标识是否在【此前进程】用过。
+
+        跨进程复用的 seq 会让「旧回应」在 P1-P4 上全部命中，
+        客户端无法证明因果关系。此时必须记下，供判定段降级。
+        """
+        state = self._load_state()
+        rec = state.get("used", {}).get(str(seq))
+        reused = rec is not None
+        self._identity_reused = reused
+        if reused:
+            self._reused_detail = {
+                "seq": seq,
+                "previous_request_sha256": rec.get("request_sha256"),
+                "same_request": rec.get("request_sha256") == request_sha256,
+                "previously_seen_at": rec.get("last_seen"),
+            }
+        return reused
 
     # -- 主流程 ---------------------------------------------------
     def query(self, seq, session=1, sender=MANIFOLD2_ADDRESS,
@@ -317,8 +373,31 @@ class VersionQueryClient:
                 "seq 必须严格递增：上次 %d，本次 %d" % (self._last_seq, seq))
 
         request = build_version_request(seq, session, sender, reciver)
+        req_sha = hashlib.sha256(request).hexdigest()
+
+        # 跨进程归属检查必须在发出前完成：若此 seq 已被前一次进程用过，
+        # 则本次即便 P1-P4 全中也无法证明「这是回应我」
+        reused = self._check_identity_reuse(seq, req_sha)
+
         self._pending = seq
         self._last_seq = seq
+
+        # 立即登记，避免中途崩溃后再次复用
+        if self.state_path:
+            state = self._load_state()
+            state.setdefault("used", {})[str(seq)] = {
+                "request_sha256": req_sha,
+                "last_seen": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "process_pid": os.getpid(),
+            }
+            try:
+                self._save_state(state)
+            except OSError as exc:
+                # 写不进去意味着下次无法判定复用，属不安全状态
+                raise RuntimeError(
+                    "无法写入请求标识状态文件 %s: %s；"
+                    "在无状态文件的情况下无法保证跨进程归属"
+                    % (self.state_path, exc))
 
         t_sent = time.monotonic()
         deadline = t_sent + self.timeout_ms / 1000.0
@@ -407,8 +486,15 @@ class VersionQueryClient:
 
         # -- 判定 -------------------------------------------------
         if reply is not None:
-            verdict = PASS
-            deadline_reason = "matched"
+            if self._identity_reused:
+                # 请求标识在本进程之前已被用过：即便 P1-P4 全中，
+                # 也无法证明这条回应是回应「刚刚发出的这一帧」。
+                # 该 ACK 可能来自上一次进程留下的缓冲残留。
+                verdict = INCONCLUSIVE
+                deadline_reason = "identity_reused_unattributable"
+            else:
+                verdict = PASS
+                deadline_reason = "matched"
         elif mismatch_hit is not None:
             verdict = FAIL_MISMATCH
             deadline_reason = "source_mismatch"
@@ -431,6 +517,15 @@ class VersionQueryClient:
         summary = {}
         for r in rejects:
             summary[r["reason"]] = summary.get(r["reason"], 0) + 1
+
+        attribution = {
+            "identity_reused": self._identity_reused,
+            "reused_detail": self._reused_detail,
+            "state_file": self.state_path,
+            "basis": ("request_identity_not_seen_before"
+                      if not self._identity_reused
+                      else "request_identity_previously_used"),
+        }
 
         result = {
             "client_version": CLIENT_VERSION,
@@ -459,6 +554,7 @@ class VersionQueryClient:
                 "reason": deadline_reason,
             },
             "events": self._events,
+            "attribution": attribution,
             "verdict": verdict,
             "exit_status": EXIT_CODES[verdict],
         }
@@ -469,10 +565,30 @@ class VersionQueryClient:
 
 
 # ---------------------------------------------------------------- 用例驱动
+def default_state_path(input_path):
+    """为某份输入派生默认请求标识记录路径。
+
+    按输入文件分桶，使得：
+      * 同一份输入在不同进程里重复回放时，第二次能被识别为「标识复用」；
+      * 不同输入（即便 seq 相同）互不影响，不会误伤正常用例。
+    """
+    import tempfile
+    key = hashlib.sha256(os.path.abspath(input_path).encode("utf-8")).hexdigest()[:16]
+    d = os.path.join(tempfile.gettempdir(), "rmver_state")
+    return os.path.join(d, key + ".json")
+
+
 def run_case(input_path, seq, case_id=None, timeout_ms=500.0,
              session=1, payload_expect=FIRMWARE_VERSION_SOURCE,
-             extra_chunks=None):
-    """读一份输入，跑一次查询，返回结果 dict。"""
+             extra_chunks=None, state_path="auto"):
+    """读一份输入，跑一次查询，返回结果 dict。
+
+    state_path: "auto" = 按输入文件派生；None = 不启用持久化；
+                其它字符串 = 显式指定（测试用，保证隔离）。
+    """
+    if state_path == "auto":
+        state_path = default_state_path(input_path)
+
     with open(input_path, "rb") as f:
         data = f.read()
 
@@ -481,7 +597,8 @@ def run_case(input_path, seq, case_id=None, timeout_ms=500.0,
         chunks = list(extra_chunks) + chunks
 
     transport = FileReplayTransport(chunks, label=input_path)
-    client = VersionQueryClient(transport, timeout_ms=timeout_ms)
+    client = VersionQueryClient(transport, timeout_ms=timeout_ms,
+                                state_path=state_path)
     result = client.query(seq, session=session)
 
     result["case_id"] = case_id or input_path
@@ -515,6 +632,9 @@ def _print_summary(result):
     print("  elapsed_ms : %.3f   timeout_ms=%.1f   reason=%s"
           % (result["elapsed_ms"], result["timeout_ms"],
              result["deadline"]["reason"]))
+    att = result.get("attribution") or {}
+    print("  attribution: reused=%s basis=%s"
+          % (att.get("identity_reused"), att.get("basis")))
     reply = result["reply"]
     if reply.get("found"):
         print("  reply      : offset=%d seq=%d sender=0x%02x payload=0x%08x"
@@ -538,13 +658,27 @@ def main(argv=None):
     ap.add_argument("--timeout-ms", type=float, default=500.0)
     ap.add_argument("--case-id", default=None)
     ap.add_argument("--json-out", default=None, help="结果 JSON 输出路径")
+    ap.add_argument("--state-path", default="auto",
+                    help="请求标识记录文件；auto=按输入文件派生，'' = 不启用")
+    ap.add_argument("--reset-state", action="store_true",
+                    help="先删除状态文件再运行（仅用于需要干净起点的复跑）")
     ap.add_argument("--quiet", action="store_true")
     args = ap.parse_args(argv)
+
+    state_path = args.state_path
+    if state_path == "auto":
+        state_path = default_state_path(args.input)
+    elif state_path == "":
+        state_path = None
+
+    if args.reset_state and state_path and os.path.exists(state_path):
+        os.remove(state_path)
 
     try:
         result = run_case(
             args.input, args.seq, case_id=args.case_id,
-            timeout_ms=args.timeout_ms, session=args.session)
+            timeout_ms=args.timeout_ms, session=args.session,
+            state_path=state_path)
     except Exception as exc:                      # noqa: BLE001
         import traceback
         err = {
